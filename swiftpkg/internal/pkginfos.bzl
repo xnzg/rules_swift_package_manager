@@ -167,7 +167,8 @@ def _get(
         resolved_pkg_map = None,
         collect_src_info = True,
         registries_directory = None,
-        replace_scm_with_registry = False):
+        replace_scm_with_registry = False,
+        requested_traits = None):
     """Retrieves the package information for the Swift package defined at the \
     specified directory.
 
@@ -188,6 +189,8 @@ def _get(
             configuration file for setting a Swift Package Registry.
         replace_scm_with_registry: Optional. A `bool` specifying whether to
             replace SCM references with registry references.
+        requested_traits: Optional. A `list` of trait names to enable for
+            this package instead of its default trait set.
 
     Returns:
         A `struct` representing the package information as returned by
@@ -239,6 +242,7 @@ def _get(
         desc_manifest = desc_manifest,
         collect_src_info = collect_src_info,
         resolved_pkg_map = resolved_pkg_map,
+        requested_traits = requested_traits,
     )
 
     # Dump the merged pkg_info for debug purposes
@@ -247,7 +251,38 @@ def _get(
 
     return pkg_info
 
-def _new_dependency_from_desc_json_map(dep_names_by_id, dep_map, resolved_dep_map = None):
+def _new_trait_requests_by_id(dump_deps):
+    """Collect the trait selections declared on package dependencies.
+
+    Args:
+        dump_deps: The `dependencies` list from the parsed dump JSON.
+
+    Returns:
+        A `dict` mapping dependency identities to the raw list of requested
+        trait entries (each a `dict` with a `name` and an optional
+        `condition`). Identities without a recorded selection are absent.
+    """
+    trait_requests_by_id = {}
+    for dep in dump_deps:
+        dep_list = (
+            dep.get("sourceControl") or
+            dep.get("fileSystem") or
+            dep.get("registry")
+        )
+        if not dep_list:
+            continue
+        dep_map = dep_list[0]
+        traits = dep_map.get("traits")
+        if traits == None:
+            continue
+        trait_requests_by_id[dep_map["identity"]] = traits
+    return trait_requests_by_id
+
+def _new_dependency_from_desc_json_map(
+        dep_names_by_id,
+        dep_map,
+        resolved_dep_map = None,
+        trait_requests = None):
     identity = dep_map["identity"]
     type = dep_map["type"]
     name = dep_names_by_id.get(identity)
@@ -298,6 +333,7 @@ def _new_dependency_from_desc_json_map(dep_names_by_id, dep_map, resolved_dep_ma
         source_control = source_control,
         file_system = file_system,
         registry = registry,
+        trait_requests = trait_requests,
     )
 
 def _new_pin_from_resolved_dep_map(resolved_dep_map):
@@ -342,14 +378,17 @@ def _new_product_from_desc_json_map(prd_map):
         type = prd_type,
     )
 
-def _enabled_traits_from_dump_manifest(dump_manifest):
-    """Compute the sorted list of enabled trait names from the dump manifest.
+def _resolve_traits_from_dump_manifest(dump_manifest, requested_traits):
+    """Expand requested trait names into the full set of enabled traits.
 
-    Finds the "default" trait and recursively resolves its enabledTraits.
-    Pre-6.1 packages without a traits array return an empty list.
+    The special name "default" (SE-0450 `.defaults`) expands to the package's
+    default trait set. Every requested trait recursively enables its
+    `enabledTraits`. Pre-6.1 packages without a traits array return an empty
+    list.
 
     Args:
         dump_manifest: A `dict` representing the parsed dump JSON.
+        requested_traits: A `list` of requested trait name strings.
 
     Returns:
         A sorted `list` of enabled trait name strings.
@@ -363,15 +402,16 @@ def _enabled_traits_from_dump_manifest(dump_manifest):
     for trait in traits_list:
         traits_by_name[trait["name"]] = trait.get("enabledTraits", [])
 
-    # Find the default trait's enabled traits
-    default_enabled = traits_by_name.get(_DEFAULT_TRAIT_NAME, [])
-    if not default_enabled:
-        return []
+    worklist = []
+    for trait_name in requested_traits:
+        if trait_name == _DEFAULT_TRAIT_NAME:
+            worklist.extend(traits_by_name.get(_DEFAULT_TRAIT_NAME, []))
+        else:
+            worklist.append(trait_name)
 
     # Recursively resolve transitive trait enablement
     resolved = sets.make()
-    worklist = list(default_enabled)
-    for _iteration in range(len(traits_list) * 2):
+    for _iteration in range(len(worklist) + len(traits_list) * 2):
         if not worklist:
             break
         trait_name = worklist.pop(0)
@@ -383,6 +423,21 @@ def _enabled_traits_from_dump_manifest(dump_manifest):
                 worklist.append(transitive)
 
     return sorted(sets.to_list(resolved))
+
+def _enabled_traits_from_dump_manifest(dump_manifest):
+    """Compute the sorted list of enabled default trait names from the dump \
+    manifest.
+
+    Args:
+        dump_manifest: A `dict` representing the parsed dump JSON.
+
+    Returns:
+        A sorted `list` of enabled trait name strings.
+    """
+    return _resolve_traits_from_dump_manifest(
+        dump_manifest,
+        [_DEFAULT_TRAIT_NAME],
+    )
 
 def _trait_condition_satisfied(condition_traits, enabled_traits):
     """Returns True if all traits in the condition are enabled.
@@ -766,7 +821,8 @@ def _new_from_parsed_json(
         dump_manifest,
         desc_manifest,
         collect_src_info,
-        resolved_pkg_map = None):
+        resolved_pkg_map = None,
+        requested_traits = None):
     """Returns the package information from the provided Swift package JSON \
     structures.
 
@@ -780,6 +836,8 @@ def _new_from_parsed_json(
             `Package.resolved` JSON.
         collect_src_info: A `bool` specifying whether source information
             should be collected for the package.
+        requested_traits: Optional. A `list` of trait names to enable for
+            this package instead of its default trait set.
 
     Returns:
         A `struct` representing the package information as returned by
@@ -799,11 +857,15 @@ def _new_from_parsed_json(
         pins = resolved_pkg_map.get("pins", [])
         resolved_deps_by_id = {pin["identity"]: pin for pin in pins}
 
+    trait_requests_by_id = _new_trait_requests_by_id(
+        dump_manifest["dependencies"],
+    )
     dependencies = [
         _new_dependency_from_desc_json_map(
             dep_names_by_id,
             dep_map,
             resolved_dep_map = resolved_deps_by_id.get(dep_map["identity"]),
+            trait_requests = trait_requests_by_id.get(dep_map["identity"]),
         )
         for dep_map in desc_manifest["dependencies"]
     ]
@@ -820,7 +882,13 @@ def _new_from_parsed_json(
         for target_map in desc_manifest["targets"]
     }
 
-    enabled_traits = _enabled_traits_from_dump_manifest(dump_manifest)
+    if requested_traits != None:
+        enabled_traits = _resolve_traits_from_dump_manifest(
+            dump_manifest,
+            requested_traits,
+        )
+    else:
+        enabled_traits = _enabled_traits_from_dump_manifest(dump_manifest)
 
     pkg_path = desc_manifest["path"]
     targets = []
@@ -1012,7 +1080,8 @@ def _new_dependency(
         name,
         source_control = None,
         file_system = None,
-        registry = None):
+        registry = None,
+        trait_requests = None):
     """Creates a `struct` representing an external dependency for a Swift \
     package.
 
@@ -1028,6 +1097,8 @@ def _new_dependency(
         registry: Optional. A `struct` as returned by
             `pkginfos.new_registry()`. If present, it identifies the
             dependency as being loaded from a Swift package registry.
+        trait_requests: Optional. The raw list of trait entries requested for
+            this dependency by the declaring manifest (SE-0450).
 
     Returns:
         A `struct` representing an external dependency.
@@ -1039,6 +1110,7 @@ def _new_dependency(
         source_control = source_control,
         file_system = file_system,
         registry = registry,
+        trait_requests = trait_requests,
     )
 
 def _new_source_control(pin):
@@ -2098,6 +2170,8 @@ build_setting_kinds = struct(
 pkginfos = struct(
     enabled_traits_from_dump_manifest = _enabled_traits_from_dump_manifest,
     get = _get,
+    get_dump_manifest = _get_dump_manifest,
+    resolve_traits_from_dump_manifest = _resolve_traits_from_dump_manifest,
     new = _new,
     new_artifact_download_info = _new_artifact_download_info,
     new_build_setting = _new_build_setting,

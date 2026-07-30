@@ -8,7 +8,9 @@ load("//swiftpkg/internal:pkginfos.bzl", "pkginfos")
 load("//swiftpkg/internal:registry_swift_package.bzl", "registry_swift_package")
 load("//swiftpkg/internal:repository_utils.bzl", "repository_utils")
 load("//swiftpkg/internal:swift_deps_info.bzl", "swift_deps_info")
+load("//swiftpkg/internal:swift_deps_traits.bzl", "swift_deps_traits")
 load("//swiftpkg/internal:swift_package.bzl", "PATCH_ATTRS", "TOOL_ATTRS", "swift_package")
+load("//swiftpkg/internal:swift_package_manifest.bzl", "swift_package_manifest")
 load("//swiftpkg/internal:swift_package_tool_attrs.bzl", "swift_package_tool_attrs")
 load("//swiftpkg/internal:swift_package_tool_repo.bzl", "swift_package_tool_repo")
 
@@ -183,6 +185,44 @@ def _declare_pkgs_from_package(module_ctx, from_package, config_pkgs, config_swi
         if to_process:
             fail("Expected no more items to process, but found some.")
 
+    # Honor SwiftPM trait selections (SE-0450). Every dependent's manifest can
+    # request traits on the packages it consumes, and the enabled set for a
+    # package is the union of the requests from all of its dependents. The
+    # requests of non-root dependents only exist inside their manifests, so a
+    # manifest-only repository is declared per source control dependency and a
+    # single `swift_package_traits` repository unions the selections into a
+    # `traits.json` that every package repository reads.
+    resolved_traits = None
+    if from_package.resolve_dependency_traits:
+        manifests = {}
+        for dep in all_deps_by_id.values():
+            if not dep.source_control or not dep.source_control.pin or \
+               not dep.source_control.pin.state:
+                continue
+            config_pkg = config_pkgs.get(dep.name)
+            if config_pkg == None:
+                config_pkg = config_pkgs.get(
+                    bazel_repo_names.from_identity(dep.identity),
+                )
+            manifest_repo_name = _declare_manifest_repo(
+                dep,
+                config_pkg,
+                from_package,
+            )
+            manifest_label = "@{}//:dump.json".format(manifest_repo_name)
+            manifests[manifest_label] = dep.identity
+        root_trait_requests = {
+            dep.identity: dep.trait_requests
+            for dep in pkg_info.dependencies
+        }
+        swift_deps_traits(
+            name = "swift_package_traits",
+            manifests = manifests,
+            root_enabled_traits = pkg_info.enabled_traits,
+            root_trait_requests_json = json.encode(root_trait_requests),
+        )
+        resolved_traits = "@swift_package_traits//:traits.json"
+
     # Declare the Bazel repositories.
     for dep in all_deps_by_id.values():
         # Declare a placeholder repository for unresolved dependencies.,
@@ -214,6 +254,7 @@ the Swift package to make it available.\
             config_swift_package,
             from_package.cached_json_directory,
             config_pkg.target_deps if config_pkg else {},
+            resolved_traits,
         )
 
     # Add all transitive dependencies to direct_dep_repo_names if `publicly_expose_all_targets` flag is set.
@@ -240,13 +281,49 @@ def _declare_unresolved_pkg_from_dependency(dep):
     name = bazel_repo_names.from_identity(dep.identity)
     _unresolved_swift_package_repo(name = name)
 
+def _declare_manifest_repo(dep, config_pkg, from_package):
+    name = bazel_repo_names.from_identity(dep.identity) + "_manifest"
+    init_submodules = None
+    recursive_init_submodules = None
+    patch_args = None
+    patch_cmds = None
+    patch_cmds_win = None
+    patch_tool = None
+    patches = None
+    if config_pkg:
+        init_submodules = config_pkg.init_submodules
+        recursive_init_submodules = config_pkg.recursive_init_submodules
+        patch_args = config_pkg.patch_args
+        patch_cmds = config_pkg.patch_cmds
+        patch_cmds_win = config_pkg.patch_cmds_win
+        patch_tool = config_pkg.patch_tool
+        patches = config_pkg.patches
+
+    pin = dep.source_control.pin
+    swift_package_manifest(
+        name = name,
+        commit = pin.state.revision,
+        remote = pin.location,
+        env = from_package.env,
+        env_inherit = from_package.env_inherit,
+        init_submodules = init_submodules,
+        recursive_init_submodules = recursive_init_submodules,
+        patch_args = patch_args,
+        patch_cmds = patch_cmds,
+        patch_cmds_win = patch_cmds_win,
+        patch_tool = patch_tool,
+        patches = patches,
+    )
+    return name
+
 def _declare_pkg_from_dependency(
         dep,
         config_pkg,
         from_package,
         config_swift_package,
         cached_json_directory,
-        target_deps):
+        target_deps,
+        resolved_traits):
     if cached_json_directory:
         cached_json_directory = paths.join(cached_json_directory, dep.name)
     name = bazel_repo_names.from_identity(dep.identity)
@@ -262,6 +339,7 @@ def _declare_pkg_from_dependency(
         patch_tool = None
         patches = None
         publicly_expose_all_targets = None
+        traits = None
         if config_pkg:
             init_submodules = config_pkg.init_submodules
             recursive_init_submodules = config_pkg.recursive_init_submodules
@@ -271,6 +349,7 @@ def _declare_pkg_from_dependency(
             patch_tool = config_pkg.patch_tool
             patches = config_pkg.patches
             publicly_expose_all_targets = config_pkg.publicly_expose_all_targets
+            traits = config_pkg.traits
 
         registries = from_package.registries
         replace_scm_with_registry = False
@@ -302,6 +381,9 @@ def _declare_pkg_from_dependency(
             registries = registries,
             replace_scm_with_registry = replace_scm_with_registry,
             target_deps = target_deps,
+            package_identity = dep.identity,
+            resolved_traits = resolved_traits,
+            traits = traits,
         )
 
     elif dep.file_system:
@@ -425,6 +507,17 @@ package description generation)\
 Environment variables to inherit from the external environment that will be \
 passed to the execution environments for this repository rule. (e.g. SPM version check, \
 SPM dependency resolution, SPM package description generation)\
+""",
+            ),
+            "resolve_dependency_traits": attr.bool(
+                default = True,
+                doc = """\
+Honor the SwiftPM trait selections (SE-0450) that packages in the dependency \
+graph declare on their dependencies. A package's enabled traits become the \
+union of the selections from all of its dependents, matching SwiftPM's trait \
+unification. This declares an additional manifest-only repository per source \
+control dependency. Setting this to `False` restores the previous behavior \
+of enabling every package's default traits.\
 """,
             ),
             "resolve_transitive_local_dependencies": attr.bool(

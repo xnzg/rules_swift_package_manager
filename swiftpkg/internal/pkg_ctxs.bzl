@@ -12,7 +12,8 @@ def _read(
         resolved_pkg_map = None,
         registries_directory = None,
         replace_scm_with_registry = False,
-        target_deps = {}):
+        target_deps = {},
+        requested_traits = None):
     pkg_info = pkginfos.get(
         repository_ctx = repository_ctx,
         directory = repo_dir,
@@ -21,6 +22,7 @@ def _read(
         resolved_pkg_map = resolved_pkg_map,
         registries_directory = registries_directory,
         replace_scm_with_registry = replace_scm_with_registry,
+        requested_traits = requested_traits,
     )
     return _new(
         pkg_info = pkg_info,

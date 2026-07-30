@@ -47,6 +47,17 @@ def _update_git_attrs(orig, keys, override):
         result.pop("branch", None)
     return result
 
+def _requested_traits(repository_ctx):
+    attr = repository_ctx.attr
+    if attr.traits:
+        return attr.traits
+    if attr.resolved_traits and attr.package_identity:
+        traits_by_identity = json.decode(
+            repository_ctx.read(attr.resolved_traits),
+        )
+        return traits_by_identity.get(attr.package_identity)
+    return None
+
 def _swift_package_impl(repository_ctx):
     attr = repository_ctx.attr
     directory = str(repository_ctx.path("."))
@@ -96,6 +107,7 @@ def _swift_package_impl(repository_ctx):
         registries_directory = registries_directory,
         replace_scm_with_registry = replace_scm_with_registry,
         target_deps = repository_ctx.attr.target_deps,
+        requested_traits = _requested_traits(repository_ctx),
     )
     repo_rules.gen_build_files(repository_ctx, pkg_ctx)
 
@@ -229,6 +241,15 @@ The structure and labels of exposed targets may change in future releases
 without requiring a major version bump.
 """,
     ),
+    "traits": attr.string_list(
+        default = [],
+        doc = """\
+Trait names to enable for this package, replacing the set that SwiftPM trait \
+unification would compute from the dependency graph. The special name \
+`default` includes the package's default traits. An empty list means no \
+override.\
+""",
+    ),
 }
 
 _ALL_ATTRS = dicts.add(
@@ -242,6 +263,16 @@ _ALL_ATTRS = dicts.add(
         "netrc": attr.label(
             default = None,
             doc = "A `.netrc` file for authentication when downloading binary artifacts.",
+        ),
+        "package_identity": attr.string(
+            doc = "The SwiftPM identity for the package.",
+        ),
+        "resolved_traits": attr.label(
+            allow_single_file = True,
+            doc = """\
+A JSON file mapping package identities to the trait names enabled for them, \
+as produced by the `swift_deps_traits` repository rule.\
+""",
         ),
         "version": attr.string(doc = "The resolved version of the package."),
     },
